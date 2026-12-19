@@ -1,0 +1,1367 @@
+name: Build HeartTrack
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Prepare Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android tools
+        run: |
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Create HeartTrack
+        shell: bash
+        run: |
+          mkdir -p src/com/hearttrack/app classes dex
+
+          cat > AndroidManifest.xml <<'XML'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="com.hearttrack.app"
+              android:versionCode="1"
+              android:versionName="1.0">
+
+              <uses-sdk android:minSdkVersion="31"
+                        android:targetSdkVersion="33"/>
+
+              <uses-feature
+                  android:name="android.hardware.bluetooth_le"
+                  android:required="true"/>
+
+              <uses-permission
+                  android:name="android.permission.BLUETOOTH_SCAN"
+                  android:usesPermissionFlags="neverForLocation"/>
+              <uses-permission
+                  android:name="android.permission.BLUETOOTH_CONNECT"/>
+              <uses-permission
+                  android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission
+                  android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission
+                  android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"/>
+              <uses-permission
+                  android:name="android.permission.WAKE_LOCK"/>
+
+              <application
+                  android:label="HeartTrack 心率记录"
+                  android:allowBackup="false"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:screenOrientation="portrait"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".HeartService"
+                      android:exported="false"
+                      android:foregroundServiceType="connectedDevice"/>
+              </application>
+          </manifest>
+          XML
+
+          cat > src/com/hearttrack/app/Store.java <<'JAVA'
+          package com.hearttrack.app;
+
+          import android.content.*;
+          import android.database.Cursor;
+          import android.database.sqlite.*;
+          import java.util.*;
+
+          public class Store extends SQLiteOpenHelper {
+              public Store(Context c) {
+                  super(c,"hearttrack.db",null,1);
+              }
+
+              public void onCreate(SQLiteDatabase db) {
+                  db.execSQL("CREATE TABLE sessions("+
+                      "id INTEGER PRIMARY KEY AUTOINCREMENT,"+
+                      "started INTEGER,ended INTEGER,duration INTEGER DEFAULT 0,"+
+                      "peak INTEGER DEFAULT 0,mean REAL DEFAULT 0,"+
+                      "note TEXT DEFAULT '',finished INTEGER DEFAULT 0)");
+
+                  db.execSQL("CREATE TABLE samples("+
+                      "sid INTEGER,t INTEGER,bpm INTEGER)");
+
+                  db.execSQL("CREATE INDEX sample_index ON samples(sid,t)");
+                  db.execSQL("CREATE INDEX session_index ON sessions(started)");
+              }
+
+              public void onUpgrade(SQLiteDatabase d,int a,int b) {}
+
+              public long begin(long time) {
+                  ContentValues v=new ContentValues();
+                  v.put("started",time);
+                  v.put("ended",time);
+                  return getWritableDatabase().insertOrThrow("sessions",null,v);
+              }
+
+              public void checkpoint(long id,long duration,int peak,
+                                     double mean,boolean finished) {
+                  ContentValues v=new ContentValues();
+                  v.put("duration",duration);
+                  v.put("ended",System.currentTimeMillis());
+                  v.put("peak",peak);
+                  v.put("mean",mean);
+                  v.put("finished",finished?1:0);
+                  getWritableDatabase().update(
+                      "sessions",v,"id=?",new String[]{""+id});
+              }
+
+              public void sample(long id,long time,int bpm,
+                                 int peak,double mean) {
+                  SQLiteDatabase db=getWritableDatabase();
+                  db.beginTransaction();
+                  try {
+                      db.execSQL("INSERT INTO samples VALUES(?,?,?)",
+                          new Object[]{id,time,bpm});
+                      checkpoint(id,time,peak,mean,false);
+                      db.setTransactionSuccessful();
+                  } finally {
+                      db.endTransaction();
+                  }
+              }
+
+              public void note(long id,String text) {
+                  ContentValues v=new ContentValues();
+                  v.put("note",text);
+                  getWritableDatabase().update(
+                      "sessions",v,"id=?",new String[]{""+id});
+              }
+
+              public Cursor history(long from,long to,boolean end,long active) {
+                  String key=end?"ended":"started";
+                  return getReadableDatabase().rawQuery(
+                      "SELECT id,started,ended,duration,peak,mean,note,finished "+
+                      "FROM sessions WHERE "+key+" >= ? AND "+key+
+                      " < ? AND id != ? ORDER BY started DESC",
+                      new String[]{""+from,""+to,""+active});
+              }
+
+              public Cursor detail(long id) {
+                  return getReadableDatabase().rawQuery(
+                      "SELECT id,started,ended,duration,peak,mean,note,finished "+
+                      "FROM sessions WHERE id=?",new String[]{""+id});
+              }
+
+              public ArrayList<long[]> points(long id) {
+                  ArrayList<long[]> result=new ArrayList<>();
+                  try(Cursor c=getReadableDatabase().rawQuery(
+                      "SELECT t,bpm FROM samples WHERE sid=? ORDER BY t",
+                      new String[]{""+id})) {
+                      while(c.moveToNext())
+                          result.add(new long[]{c.getLong(0),c.getInt(1)});
+                  }
+                  return result;
+              }
+          }
+          JAVA
+
+          cat > src/com/hearttrack/app/HeartService.java <<'JAVA'
+          package com.hearttrack.app;
+
+          import android.app.*;
+          import android.bluetooth.*;
+          import android.content.*;
+          import android.os.*;
+          import java.util.*;
+
+          public class HeartService extends Service {
+
+              static final UUID HR=UUID.fromString(
+                  "0000180d-0000-1000-8000-00805f9b34fb");
+              static final UUID MEASURE=UUID.fromString(
+                  "00002a37-0000-1000-8000-00805f9b34fb");
+              static final UUID CCC=UUID.fromString(
+                  "00002902-0000-1000-8000-00805f9b34fb");
+
+              final Handler handler=new Handler(Looper.getMainLooper());
+              final ArrayList<long[]> data=new ArrayList<>();
+
+              BluetoothGatt gatt;
+              BluetoothDevice device;
+              Store store;
+              PowerManager.WakeLock wake;
+              String status="尚未连接心率带";
+              String name="";
+              boolean ready=false,active=false,paused=false;
+              boolean destroyed=false;
+              int bpm=0,peak=0;
+              long count=0,sum=0,base=0,segment=0;
+              long session=-1,lastBeat=0;
+              long lastUpdate=0;
+
+              public class LocalBinder extends Binder {
+                  HeartService service(){return HeartService.this;}
+              }
+
+              final LocalBinder binder=new LocalBinder();
+
+              public IBinder onBind(Intent i){return binder;}
+
+              public void onCreate() {
+                  super.onCreate();
+                  store=new Store(this);
+                  PowerManager pm=getSystemService(PowerManager.class);
+                  wake=pm.newWakeLock(
+                      PowerManager.PARTIAL_WAKE_LOCK,"HeartTrack:Recording");
+                  wake.setReferenceCounted(false);
+
+                  NotificationChannel channel=new NotificationChannel(
+                      "record","心率记录",NotificationManager.IMPORTANCE_LOW);
+                  getSystemService(NotificationManager.class)
+                      .createNotificationChannel(channel);
+                  handler.post(tick);
+              }
+
+              long now(){return SystemClock.elapsedRealtime();}
+
+              long duration() {
+                  return base+(active&&!paused?now()-segment:0);
+              }
+
+              double mean(){return count==0?0:(double)sum/count;}
+
+              int current() {
+                  return ready&&now()-lastBeat<10000?bpm:0;
+              }
+
+              static String clock(long ms) {
+                  long s=ms/1000;
+                  return String.format(Locale.US,"%02d:%02d:%02d",
+                      s/3600,(s/60)%60,s%60);
+              }
+
+              Notification notification() {
+                  Intent open=new Intent(this,MainActivity.class)
+                      .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP|
+                                Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                  PendingIntent p=PendingIntent.getActivity(
+                      this,0,open,PendingIntent.FLAG_IMMUTABLE|
+                      PendingIntent.FLAG_UPDATE_CURRENT);
+
+                  String value=current()>0?current()+" bpm":"等待心率";
+                  return new Notification.Builder(this,"record")
+                      .setSmallIcon(android.R.drawable.ic_media_play)
+                      .setContentTitle(paused?"训练已暂停":"心率记录中")
+                      .setContentText(clock(duration())+"  ·  "+value)
+                      .setOnlyAlertOnce(true)
+                      .setOngoing(true)
+                      .setContentIntent(p)
+                      .build();
+              }
+
+              public int onStartCommand(Intent i,int flags,int id) {
+                  if(!active) {
+                      startForeground(70,notification());
+
+                      if(device==null) {
+                          stopForeground(STOP_FOREGROUND_REMOVE);
+                          stopSelf();
+                          return START_NOT_STICKY;
+                      }
+
+                      try {
+                          session=store.begin(System.currentTimeMillis());
+                          peak=0;
+                          count=0;
+                          sum=0;
+                          base=0;
+                          data.clear();
+                          segment=now();
+                          active=true;
+                          paused=false;
+                          wake.acquire();
+                          lastUpdate=now();
+                      } catch(Exception e) {
+                          status="无法创建记录，请检查存储空间";
+                          active=false;
+                          release();
+                          stopForeground(STOP_FOREGROUND_REMOVE);
+                          stopSelf();
+                      }
+                  }
+                  return START_NOT_STICKY;
+              }
+
+              void release(){
+                  if(wake!=null&&wake.isHeld())wake.release();
+              }
+
+              void pauseOrResume() {
+                  if(!active)return;
+                  if(paused) {
+                      segment=now();
+                      paused=false;
+                  } else {
+                      base=duration();
+                      paused=true;
+                  }
+                  checkpoint(false);
+                  updateNotification();
+              }
+
+              void checkpoint(boolean finished) {
+                  if(session<0)return;
+                  try {
+                      store.checkpoint(session,duration(),peak,mean(),finished);
+                  } catch(Exception e) {
+                      status="保存失败，请检查手机存储空间";
+                  }
+              }
+
+              long finish() {
+                  if(!active)return -1;
+                  base=duration();
+                  active=false;
+                  paused=false;
+                  checkpoint(true);
+                  long result=session;
+                  session=-1;
+                  release();
+                  stopForeground(STOP_FOREGROUND_REMOVE);
+                  stopSelf();
+                  return result;
+              }
+
+              void updateNotification() {
+                  if(!active)return;
+                  try {
+                      getSystemService(NotificationManager.class)
+                          .notify(70,notification());
+                  } catch(SecurityException ignored){}
+              }
+
+              final Runnable tick=new Runnable(){
+                  public void run(){
+                      if(destroyed)return;
+                      if(active&&now()-lastUpdate>=5000){
+                          lastUpdate=now();
+                          checkpoint(false);
+                          updateNotification();
+                      }
+                      if(ready&&now()-lastBeat>25000){
+                          retry("心率信号中断");
+                      }
+                      handler.postDelayed(this,1000);
+                  }
+              };
+
+              void choose(BluetoothDevice d,String label) {
+                  device=d;
+                  name=label;
+                  connect();
+              }
+
+              final Runnable reconnect=()->connect();
+
+              final Runnable timeout=()->{
+                  if(!ready)retry("连接超时");
+              };
+
+              void closeGatt(){
+                  handler.removeCallbacks(timeout);
+                  BluetoothGatt old=gatt;
+                  gatt=null;
+                  ready=false;
+                  bpm=0;
+                  if(old!=null) {
+                      try{old.disconnect();}catch(Exception ignored){}
+                      try{old.close();}catch(Exception ignored){}
+                  }
+              }
+
+              void connect(){
+                  if(device==null||destroyed)return;
+                  handler.removeCallbacks(reconnect);
+                  closeGatt();
+                  status="正在连接 "+name;
+                  try {
+                      BluetoothAdapter adapter=
+                          getSystemService(BluetoothManager.class).getAdapter();
+                      if(adapter==null||!adapter.isEnabled()){
+                          retry("请打开手机蓝牙");
+                          return;
+                      }
+                      gatt=device.connectGatt(this,false,callback,
+                          BluetoothDevice.TRANSPORT_LE);
+                      if(gatt==null){
+                          retry("连接失败");
+                          return;
+                      }
+                      handler.postDelayed(timeout,18000);
+                  } catch(SecurityException e){
+                      status="请授予附近设备权限";
+                  } catch(Exception e){
+                      retry("蓝牙连接异常");
+                  }
+              }
+
+              void retry(String reason) {
+                  closeGatt();
+                  handler.removeCallbacks(reconnect);
+                  status=reason+"，正在重连";
+                  if(!destroyed&&device!=null)
+                      handler.postDelayed(reconnect,4000);
+              }
+
+              void subscribe(BluetoothGatt g) {
+                  try {
+                      BluetoothGattService service=g.getService(HR);
+                      BluetoothGattCharacteristic c=
+                          service==null?null:service.getCharacteristic(MEASURE);
+                      if(c==null){
+                          closeGatt();
+                          status="未找到标准心率服务，请重新选择设备";
+                          return;
+                      }
+                      BluetoothGattDescriptor d=c.getDescriptor(CCC);
+                      if(d==null||!g.setCharacteristicNotification(c,true)){
+                          retry("无法订阅心率");
+                          return;
+                      }
+
+                      d.setValue(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
+                      if(!g.writeDescriptor(d))retry("订阅失败");
+                  }catch(Exception e){
+                      retry("读取设备服务失败");
+                  }
+              }
+
+              void receive(byte[] b) {
+                  if(!ready||b==null||b.length<2)return;
+
+                  int flags=b[0]&255;
+                  lastBeat=now();
+
+                  if((flags&4)!=0&&(flags&2)==0){
+                      bpm=0;
+                      status="请检查臂带佩戴位置";
+                      return;
+                  }
+
+                  int value=b[1]&255;
+                  if((flags&1)!=0){
+                      if(b.length<3)return;
+                      value|=(b[2]&255)<<8;
+                  }
+
+                  if(value<=0||value>300){
+                      bpm=0;
+                      status="等待有效心率";
+                      return;
+                  }
+
+                  bpm=value;
+                  status="已连接 · "+name;
+
+                  if(!active||paused)return;
+
+                  long t=duration();
+                  int nextPeak=Math.max(peak,value);
+                  double nextMean=(double)(sum+value)/(count+1);
+
+                  try {
+                      store.sample(session,t,value,nextPeak,nextMean);
+                      data.add(new long[]{t,value});
+                      peak=nextPeak;
+                      sum+=value;
+                      count++;
+                  }catch(Exception e){
+                      status="心率保存失败，请检查存储空间";
+                  }
+              }
+
+              final BluetoothGattCallback callback=new BluetoothGattCallback(){
+
+                  public void onConnectionStateChange(
+                      BluetoothGatt g,int code,int state){
+                      handler.post(()->{
+                          if(g!=gatt)return;
+                          if(code!=BluetoothGatt.GATT_SUCCESS||
+                             state==BluetoothProfile.STATE_DISCONNECTED){
+                              retry("设备断开");
+                              return;
+                          }
+                          if(state==BluetoothProfile.STATE_CONNECTED){
+                              status="正在读取心率服务";
+                              try{
+                                  if(!g.discoverServices())retry("服务发现失败");
+                              }catch(Exception e){retry("蓝牙异常");}
+                          }
+                      });
+                  }
+
+                  public void onServicesDiscovered(BluetoothGatt g,int code){
+                      handler.post(()->{
+                          if(g!=gatt)return;
+                          if(code==BluetoothGatt.GATT_SUCCESS)subscribe(g);
+                          else retry("未能读取设备服务");
+                      });
+                  }
+
+                  public void onDescriptorWrite(BluetoothGatt g,
+                      BluetoothGattDescriptor d,int code){
+                      handler.post(()->{
+                          if(g!=gatt||!CCC.equals(d.getUuid()))return;
+                          if(code!=BluetoothGatt.GATT_SUCCESS){
+                              retry("心率订阅失败");
+                              return;
+                          }
+                          handler.removeCallbacks(timeout);
+                          ready=true;
+                          lastBeat=now();
+                          status="已连接，等待心率数据";
+                      });
+                  }
+
+                  public void onCharacteristicChanged(
+                      BluetoothGatt g,BluetoothGattCharacteristic c){
+                      byte[] raw=c.getValue();
+                      if(raw!=null)dispatch(g,c,raw.clone());
+                  }
+
+                  public void onCharacteristicChanged(
+                      BluetoothGatt g,BluetoothGattCharacteristic c,byte[] raw){
+                      if(raw!=null)dispatch(g,c,raw.clone());
+                  }
+
+                  void dispatch(BluetoothGatt g,
+                                BluetoothGattCharacteristic c,byte[] raw){
+                      if(!MEASURE.equals(c.getUuid()))return;
+                      handler.post(()->{
+                          if(g==gatt)receive(raw);
+                      });
+                  }
+              };
+
+              public void onDestroy() {
+                  destroyed=true;
+                  if(active)checkpoint(false);
+                  handler.removeCallbacksAndMessages(null);
+                  closeGatt();
+                  release();
+                  store.close();
+                  super.onDestroy();
+              }
+          }
+          JAVA
+
+          cat > src/com/hearttrack/app/Chart.java <<'JAVA'
+          package com.hearttrack.app;
+
+          import android.content.*;
+          import android.graphics.*;
+          import android.view.*;
+          import java.util.*;
+
+          public class Chart extends View {
+              List<long[]> data=Collections.emptyList();
+              long duration=0;
+              Paint pen=new Paint(Paint.ANTI_ALIAS_FLAG);
+              float density;
+
+              Chart(Context context){
+                  super(context);
+                  density=getResources().getDisplayMetrics().density;
+              }
+
+              void show(List<long[]> points,long elapsed){
+                  data=points;
+                  duration=elapsed;
+                  invalidate();
+              }
+
+              protected void onDraw(Canvas c){
+                  super.onDraw(c);
+
+                  float left=36*density,right=getWidth()-12*density;
+                  float top=14*density,bottom=getHeight()-30*density;
+                  float width=right-left,height=bottom-top;
+
+                  if(width<=0||height<=0)return;
+
+                  int low=50,high=180;
+                  if(!data.isEmpty()){
+                      low=300;
+                      high=0;
+                      for(long[] p:data){
+                          low=Math.min(low,(int)p[1]);
+                          high=Math.max(high,(int)p[1]);
+                      }
+                      low=Math.max(0,(low/10)*10-10);
+                      high=((high+9)/10)*10+10;
+                      if(high-low<40)high=low+40;
+                  }
+
+                  pen.setTextSize(11*density);
+                  pen.setStrokeWidth(density);
+                  pen.setStyle(Paint.Style.FILL);
+
+                  for(int i=0;i<=4;i++){
+                      float y=top+height*i/4;
+                      pen.setColor(0xffe7ebef);
+                      c.drawLine(left,y,right,y,pen);
+                      pen.setColor(0xff758294);
+                      int x=Math.round(high-(high-low)*i/4f);
+                      c.drawText(""+x,0,y+4*density,pen);
+                  }
+
+                  pen.setColor(0xff758294);
+                  c.drawText("00:00",left,bottom+20*density,pen);
+
+                  String end=HeartService.clock(duration);
+                  c.drawText(end,right-pen.measureText(end),
+                      bottom+20*density,pen);
+
+                  if(data.isEmpty()){
+                      String t="等待心率数据";
+                      pen.setTextSize(14*density);
+                      c.drawText(t,left+(width-pen.measureText(t))/2,
+                          top+height/2-8*density,pen);
+                      return;
+                  }
+
+                  long span=Math.max(1000,duration);
+                  pen.setColor(0xffe44450);
+                  pen.setStrokeCap(Paint.Cap.ROUND);
+                  pen.setStrokeJoin(Paint.Join.ROUND);
+                  pen.setStrokeWidth(2*density);
+
+                  float px=0,py=0;
+                  long previous=-1;
+
+                  for(long[] p:data){
+                      float x=left+width*p[0]/span;
+                      float y=bottom-height*(p[1]-low)/(high-low);
+                      if(previous>=0&&p[0]-previous<=10000){
+                          c.drawLine(px,py,x,y,pen);
+                      }else{
+                          c.drawCircle(x,y,2*density,pen);
+                      }
+                      previous=p[0];
+                      px=x;
+                      py=y;
+                  }
+                  c.drawCircle(px,py,3*density,pen);
+              }
+          }
+          JAVA
+
+          cat > src/com/hearttrack/app/MainActivity.java <<'JAVA'
+          package com.hearttrack.app;
+
+          import android.Manifest;
+          import android.app.*;
+          import android.bluetooth.*;
+          import android.bluetooth.le.*;
+          import android.content.*;
+          import android.content.pm.PackageManager;
+          import android.database.Cursor;
+          import android.graphics.*;
+          import android.graphics.drawable.*;
+          import android.os.*;
+          import android.view.*;
+          import android.widget.*;
+          import java.text.*;
+          import java.util.*;
+
+          public class MainActivity extends Activity {
+
+              static final int RED=0xffdf3949;
+              static final int DARK=0xff172338;
+              static final int GREY=0xff6c7a8d;
+              static final int BG=0xfff3f5f8;
+              static final int WHITE=0xffffffff;
+              static final int GREEN=0xff148666;
+
+              HeartService service;
+              Store store;
+              Handler handler=new Handler(Looper.getMainLooper());
+
+              LinearLayout page;
+              TextView state,heart,timer,stats;
+              Button start,pause,stop,device;
+              Chart chart;
+              int screen=0;
+              boolean bound=false;
+
+              long from=0,to=Long.MAX_VALUE;
+              boolean filterEnd=false;
+
+              BluetoothLeScanner scanner;
+              ScanCallback scanCallback;
+              AlertDialog scanDialog;
+              LinkedHashMap<String,BluetoothDevice> found=
+                  new LinkedHashMap<>();
+
+              ServiceConnection connection=new ServiceConnection(){
+                  public void onServiceConnected(ComponentName n,IBinder b){
+                      service=((HeartService.LocalBinder)b).service();
+                      refresh();
+                  }
+
+                  public void onServiceDisconnected(ComponentName n){
+                      service=null;
+                      refresh();
+                  }
+              };
+
+              protected void onCreate(Bundle b){
+                  super.onCreate(b);
+                  store=new Store(this);
+
+                  getWindow().setStatusBarColor(DARK);
+                  getWindow().setNavigationBarColor(DARK);
+                  home();
+
+                  bound=bindService(new Intent(this,HeartService.class),
+                      connection,BIND_AUTO_CREATE);
+
+                  if(Build.VERSION.SDK_INT>=33&&
+                     checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                     !=PackageManager.PERMISSION_GRANTED){
+                      requestPermissions(new String[]{
+                          Manifest.permission.POST_NOTIFICATIONS},9);
+                  }
+              }
+
+              protected void onResume(){
+                  super.onResume();
+                  handler.removeCallbacks(update);
+                  handler.post(update);
+              }
+
+              protected void onPause(){
+                  handler.removeCallbacks(update);
+                  super.onPause();
+              }
+
+              protected void onDestroy(){
+                  endScan();
+                  if(scanDialog!=null)scanDialog.dismiss();
+                  handler.removeCallbacksAndMessages(null);
+                  if(bound)unbindService(connection);
+                  store.close();
+                  super.onDestroy();
+              }
+
+              Runnable update=new Runnable(){
+                  public void run(){
+                      refresh();
+                      handler.postDelayed(this,500);
+                  }
+              };
+
+              int dp(int i){
+                  return Math.round(i*getResources().getDisplayMetrics().density);
+              }
+
+              GradientDrawable box(int color,int radius){
+                  GradientDrawable d=new GradientDrawable();
+                  d.setColor(color);
+                  d.setCornerRadius(dp(radius));
+                  return d;
+              }
+
+              LinearLayout layout(boolean row){
+                  LinearLayout v=new LinearLayout(this);
+                  v.setOrientation(row?LinearLayout.HORIZONTAL:
+                                       LinearLayout.VERTICAL);
+                  v.setGravity(Gravity.CENTER_VERTICAL);
+                  return v;
+              }
+
+              void add(LinearLayout p,View v,int height,int gap){
+                  LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(
+                      -1,height<0?-2:dp(height));
+                  lp.topMargin=dp(gap);
+                  p.addView(v,lp);
+              }
+
+              void split(LinearLayout row,View v){
+                  LinearLayout.LayoutParams lp=
+                      new LinearLayout.LayoutParams(0,dp(54),1);
+                  lp.setMargins(dp(3),0,dp(3),0);
+                  row.addView(v,lp);
+              }
+
+              TextView text(String content,int size,int color,boolean bold){
+                  TextView t=new TextView(this);
+                  t.setText(content);
+                  t.setTextColor(color);
+                  t.setTextSize(size);
+                  t.setIncludeFontPadding(true);
+                  if(bold)t.setTypeface(Typeface.DEFAULT_BOLD);
+                  return t;
+              }
+
+              TextView center(String s,int size,int color,boolean bold){
+                  TextView t=text(s,size,color,bold);
+                  t.setGravity(Gravity.CENTER);
+                  return t;
+              }
+
+              Button button(String s,int color,View.OnClickListener click){
+                  Button b=new Button(this);
+                  b.setText(s);
+                  b.setTextSize(15);
+                  b.setTextColor(WHITE);
+                  b.setAllCaps(false);
+                  b.setPadding(dp(4),0,dp(4),0);
+                  b.setBackground(box(color,14));
+                  b.setOnClickListener(click);
+                  return b;
+              }
+
+              LinearLayout card(){
+                  LinearLayout c=layout(false);
+                  c.setPadding(dp(16),dp(16),dp(16),dp(16));
+                  c.setBackground(box(WHITE,20));
+                  add(page,c,-1,14);
+                  return c;
+              }
+
+              void base(String title){
+                  ScrollView scroll=new ScrollView(this);
+                  scroll.setBackgroundColor(BG);
+                  page=layout(false);
+                  page.setGravity(Gravity.TOP);
+                  page.setPadding(dp(16),dp(22),dp(16),dp(36));
+                  scroll.addView(page,new ScrollView.LayoutParams(-1,-2));
+                  setContentView(scroll);
+                  add(page,text(title,27,DARK,true),-1,0);
+              }
+
+              void toast(String s){
+                  Toast.makeText(this,s,Toast.LENGTH_SHORT).show();
+              }
+
+              void home(){
+                  screen=0;
+                  base("HeartTrack");
+                  add(page,text("心率记录",15,GREY,false),-1,2);
+
+                  LinearLayout c=card();
+                  state=text("正在准备…",14,GREY,false);
+                  add(c,state,-1,0);
+                  device=button("搜索并连接心率带",DARK,v->scan());
+                  add(c,device,48,12);
+
+                  c=card();
+                  add(c,center("当前心率 · BPM",14,GREY,false),-1,0);
+                  heart=center("--",65,RED,true);
+                  add(c,heart,-1,0);
+                  timer=center("00:00:00",34,DARK,true);
+                  timer.setTypeface(Typeface.MONOSPACE,Typeface.BOLD);
+                  add(c,timer,-1,0);
+
+                  stats=center("平均 --    最高 --",15,GREY,false);
+                  add(c,stats,-1,10);
+
+                  LinearLayout controls=layout(true);
+                  start=button("开始计时",RED,v->{
+                      if(service==null||service.active)return;
+                      if(!service.ready){
+                          toast("请先连接心率带");
+                          return;
+                      }
+                      start.setEnabled(false);
+                      try{
+                          startForegroundService(
+                              new Intent(this,HeartService.class));
+                      }catch(Exception e){
+                          toast("启动失败，请检查蓝牙权限");
+                      }
+                  });
+
+                  pause=button("暂停",DARK,v->{
+                      if(service!=null){
+                          service.pauseOrResume();
+                          refresh();
+                      }
+                  });
+
+                  stop=button("结束",RED,v->{
+                      if(service==null||!service.active)return;
+                      new AlertDialog.Builder(this)
+                          .setTitle("结束本次记录？")
+                          .setMessage("训练记录将自动保存到历史记录。")
+                          .setNegativeButton("取消",null)
+                          .setPositiveButton("结束并保存",(d,w)->{
+                              if(service!=null&&service.active){
+                                  long id=service.finish();
+                                  detail(id);
+                              }
+                          }).show();
+                  });
+
+                  split(controls,start);
+                  split(controls,pause);
+                  split(controls,stop);
+                  add(page,controls,54,16);
+
+                  c=card();
+                  add(c,text("心率曲线",18,DARK,true),-1,0);
+                  chart=new Chart(this);
+                  add(c,chart,205,12);
+
+                  add(page,button("查看历史记录",DARK,v->history()),52,16);
+                  refresh();
+              }
+
+              void refresh(){
+                  if(screen!=0||state==null)return;
+
+                  boolean running=service!=null&&service.active;
+                  start.setVisibility(running?View.GONE:View.VISIBLE);
+                  pause.setVisibility(running?View.VISIBLE:View.GONE);
+                  stop.setVisibility(running?View.VISIBLE:View.GONE);
+
+                  if(service==null){
+                      start.setEnabled(false);
+                      state.setText("正在连接记录服务…");
+                      return;
+                  }
+
+                  start.setEnabled(service.ready&&!running);
+                  start.setAlpha(service.ready?1f:0.5f);
+                  state.setText((running?
+                      (service.paused?"已暂停  ·  ":"记录中  ·  "):"")
+                      +service.status);
+                  state.setTextColor(service.ready?GREEN:GREY);
+
+                  device.setText(service.ready?"更换心率带":"搜索并连接心率带");
+                  device.setEnabled(!running||!service.ready);
+                  device.setAlpha(device.isEnabled()?1f:0.5f);
+
+                  int value=service.current();
+                  heart.setText(value>0?""+value:"--");
+                  timer.setText(HeartService.clock(service.duration()));
+                  pause.setText(service.paused?"继续":"暂停");
+
+                  stats.setText("平均 "+
+                      (service.count>0?Math.round(service.mean())+"":"--")+
+                      " bpm     最高 "+
+                      (service.peak>0?service.peak+"":"--")+" bpm");
+
+                  chart.show(service.data,service.duration());
+              }
+
+              boolean permitted(){
+                  return checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN)
+                      ==PackageManager.PERMISSION_GRANTED&&
+                      checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
+                      ==PackageManager.PERMISSION_GRANTED;
+              }
+
+              public void onRequestPermissionsResult(
+                  int code,String[] p,int[] results){
+                  super.onRequestPermissionsResult(code,p,results);
+                  if(code==8){
+                      if(permitted())scan();
+                      else toast("请在设置中允许访问附近设备");
+                  }
+              }
+
+              void endScan(){
+                  if(scanner!=null&&scanCallback!=null){
+                      try{scanner.stopScan(scanCallback);}
+                      catch(Exception ignored){}
+                  }
+                  scanCallback=null;
+                  scanner=null;
+              }
+
+              void scan(){
+                  if(service==null)return;
+                  if(!permitted()){
+                      requestPermissions(new String[]{
+                          Manifest.permission.BLUETOOTH_SCAN,
+                          Manifest.permission.BLUETOOTH_CONNECT},8);
+                      return;
+                  }
+
+                  try{
+                      BluetoothAdapter adapter=
+                          getSystemService(BluetoothManager.class).getAdapter();
+                      if(adapter==null||!adapter.isEnabled()){
+                          toast("请先打开手机蓝牙");
+                          return;
+                      }
+
+                      endScan();
+                      scanner=adapter.getBluetoothLeScanner();
+                      if(scanner==null){
+                          toast("蓝牙暂时不可用");
+                          return;
+                      }
+
+                      found.clear();
+                      LinearLayout items=layout(false);
+                      items.setPadding(dp(16),dp(8),dp(16),dp(16));
+                      ScrollView list=new ScrollView(this);
+                      list.addView(items);
+
+                      TextView hint=text("正在搜索，请打开并佩戴 HRM70…",
+                          14,GREY,false);
+                      add(items,hint,-1,8);
+
+                      scanDialog=new AlertDialog.Builder(this)
+                          .setTitle("选择心率带")
+                          .setView(list)
+                          .setNegativeButton("关闭",null)
+                          .create();
+
+                      scanDialog.setOnDismissListener(d->endScan());
+                      scanDialog.show();
+
+                      scanCallback=new ScanCallback(){
+                          public void onScanResult(int type,ScanResult result){
+                              if(this!=scanCallback)return;
+                              try{
+                                  BluetoothDevice d=result.getDevice();
+                                  String address=d.getAddress();
+                                  if(found.containsKey(address))return;
+
+                                  ScanRecord record=result.getScanRecord();
+                                  String label=record==null?null:
+                                      record.getDeviceName();
+                                  if(label==null)label=d.getName();
+
+                                  boolean hr=record!=null&&
+                                      record.getServiceUuids()!=null&&
+                                      record.getServiceUuids().contains(
+                                          new ParcelUuid(HeartService.HR));
+
+                                  if(label==null&&!hr)return;
+                                  if(label==null)label="BLE 心率设备";
+
+                                  String title=label;
+                                  found.put(address,d);
+
+                                  String upper=title.toUpperCase(Locale.ROOT);
+                                  boolean likely=hr||upper.contains("HRM")||
+                                      upper.contains("CYCLAMI");
+
+                                  Button b=button(title+"\n"+address,
+                                      likely?GREEN:DARK,v->{
+                                          scanDialog.dismiss();
+                                          if(service!=null)
+                                              service.choose(d,title);
+                                      });
+                                  b.setTextSize(13);
+                                  LinearLayout.LayoutParams lp=
+                                      new LinearLayout.LayoutParams(-1,dp(62));
+                                  lp.topMargin=dp(8);
+                                  items.addView(b,likely?1:items.getChildCount(),lp);
+                              }catch(SecurityException ignored){}
+                          }
+
+                          public void onScanFailed(int code){
+                              hint.setText("搜索失败，请稍后重试："+code);
+                          }
+                      };
+
+                      ScanCallback current=scanCallback;
+
+                      scanner.startScan(null,new ScanSettings.Builder()
+                          .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                          .build(),current);
+
+                      handler.postDelayed(()->{
+                          if(scanCallback==current){
+                              endScan();
+                              hint.setText(found.isEmpty()?
+                                  "未找到设备，请检查臂带电量及连接状态。":
+                                  "搜索完成，请选择 HRM70 或对应的 HRM 设备。");
+                          }
+                      },15000);
+
+                  }catch(Exception e){
+                      endScan();
+                      toast("无法搜索，请检查蓝牙和附近设备权限");
+                  }
+              }
+
+              String date(long time){
+                  return new SimpleDateFormat("yyyy-MM-dd HH:mm:ss",
+                      Locale.CHINA).format(new Date(time));
+              }
+
+              String value(double n){
+                  return n>0?String.format(Locale.US,"%.0f",n):"--";
+              }
+
+              void pick(boolean beginning){
+                  Calendar c=Calendar.getInstance();
+                  long current=beginning?from:to;
+                  if(current!=0&&current!=Long.MAX_VALUE)
+                      c.setTimeInMillis(beginning?current:current-1);
+
+                  new DatePickerDialog(this,(d,y,m,day)->{
+                      c.set(Calendar.YEAR,y);
+                      c.set(Calendar.MONTH,m);
+                      c.set(Calendar.DAY_OF_MONTH,day);
+                      new TimePickerDialog(this,(t,h,min)->{
+                          c.set(Calendar.HOUR_OF_DAY,h);
+                          c.set(Calendar.MINUTE,min);
+                          c.set(Calendar.SECOND,0);
+                          c.set(Calendar.MILLISECOND,0);
+                          if(beginning)from=c.getTimeInMillis();
+                          else to=c.getTimeInMillis()+60000;
+                          history();
+                      },c.get(Calendar.HOUR_OF_DAY),
+                         c.get(Calendar.MINUTE),true).show();
+                  },c.get(Calendar.YEAR),c.get(Calendar.MONTH),
+                    c.get(Calendar.DAY_OF_MONTH)).show();
+              }
+
+              void history(){
+                  screen=1;
+                  base("历史记录");
+
+                  add(page,button("返回实时监测",DARK,v->home()),48,12);
+
+                  LinearLayout c=card();
+
+                  add(c,text("日期和时间筛选",18,DARK,true),-1,0);
+
+                  add(c,button(filterEnd?"按结束时间查询":"按开始时间查询",
+                      GREEN,v->{filterEnd=!filterEnd;history();}),46,12);
+
+                  add(c,button("从  "+(from==0?"不限":
+                      date(from).substring(0,16)),DARK,v->pick(true)),46,10);
+
+                  add(c,button("至  "+(to==Long.MAX_VALUE?"不限":
+                      date(to-1).substring(0,16)),DARK,v->pick(false)),46,10);
+
+                  LinearLayout row=layout(true);
+
+                  split(row,button("今天",GREEN,v->{
+                      Calendar now=Calendar.getInstance();
+                      now.set(Calendar.HOUR_OF_DAY,0);
+                      now.set(Calendar.MINUTE,0);
+                      now.set(Calendar.SECOND,0);
+                      now.set(Calendar.MILLISECOND,0);
+                      from=now.getTimeInMillis();
+                      now.add(Calendar.DAY_OF_MONTH,1);
+                      to=now.getTimeInMillis();
+                      history();
+                  }));
+
+                  split(row,button("全部记录",DARK,v->{
+                      from=0;
+                      to=Long.MAX_VALUE;
+                      history();
+                  }));
+
+                  add(c,row,54,12);
+
+                  if(from>=to){
+                      add(page,text("请调整时间范围",16,RED,false),-1,20);
+                      return;
+                  }
+
+                  long active=service==null?-1:service.session;
+                  try(Cursor cursor=store.history(from,to,filterEnd,active)){
+                      if(cursor.getCount()==0){
+                          add(page,center("此时间范围内没有记录",
+                              16,GREY,false),-1,26);
+                      }
+
+                      while(cursor.moveToNext()){
+                          long id=cursor.getLong(0);
+                          LinearLayout item=card();
+
+                          add(item,text(date(cursor.getLong(1)),
+                              17,DARK,true),-1,0);
+                          add(item,text("结束："+date(cursor.getLong(2)),
+                              13,GREY,false),-1,6);
+
+                          add(item,text("时长  "+
+                              HeartService.clock(cursor.getLong(3)),
+                              17,DARK,true),-1,10);
+
+                          add(item,text("平均 "+value(cursor.getDouble(5))+
+                              " bpm    最高 "+value(cursor.getInt(4))+" bpm",
+                              15,RED,false),-1,6);
+
+                          String note=cursor.getString(6);
+                          if(note!=null&&!note.isEmpty()){
+                              TextView n=text("备注："+note,14,GREY,false);
+                              n.setMaxLines(2);
+                              add(item,n,-1,8);
+                          }
+
+                          if(cursor.getInt(7)==0)
+                              add(item,text("上次记录意外中断",
+                                  13,RED,false),-1,6);
+
+                          add(item,button("查看曲线和备注",
+                              DARK,v->detail(id)),44,12);
+                      }
+                  }
+              }
+
+              void detail(long id){
+                  try(Cursor c=store.detail(id)){
+                      if(!c.moveToFirst()){
+                          toast("未找到记录");
+                          return;
+                      }
+
+                      screen=2;
+                      base("训练总结");
+
+                      LinearLayout summary=card();
+
+                      add(summary,text("开始  "+date(c.getLong(1)),
+                          15,DARK,false),-1,0);
+                      add(summary,text("结束  "+date(c.getLong(2)),
+                          15,DARK,false),-1,6);
+
+                      long duration=c.getLong(3);
+                      add(summary,center("总时长（不含暂停）",
+                          14,GREY,false),-1,18);
+
+                      add(summary,center(HeartService.clock(duration),
+                          32,DARK,true),-1,2);
+
+                      add(summary,center("最高心率  "+value(c.getInt(4))+
+                          " bpm",21,RED,true),-1,14);
+
+                      add(summary,center("平均心率  "+
+                          value(c.getDouble(5))+" bpm",
+                          21,DARK,true),-1,6);
+
+                      if(c.getInt(7)==0)
+                          add(summary,text("记录意外中断，显示已保存的数据。",
+                              14,RED,false),-1,12);
+
+                      LinearLayout graph=card();
+                      add(graph,text("完整心率曲线",18,DARK,true),-1,0);
+
+                      Chart result=new Chart(this);
+                      result.show(store.points(id),duration);
+                      add(graph,result,235,12);
+
+                      LinearLayout notes=card();
+                      add(notes,text("训练备注",18,DARK,true),-1,0);
+
+                      EditText edit=new EditText(this);
+                      edit.setText(c.getString(6));
+                      edit.setHint("例如：晚间慢跑、力量训练、身体感受…");
+                      edit.setTextSize(15);
+                      edit.setTextColor(DARK);
+                      edit.setHintTextColor(GREY);
+                      edit.setMinLines(3);
+                      edit.setGravity(Gravity.TOP);
+                      add(notes,edit,-1,10);
+
+                      add(notes,button("保存备注",RED,v->{
+                          try{
+                              store.note(id,edit.getText().toString());
+                              toast("备注已保存");
+                          }catch(Exception e){
+                              toast("备注保存失败");
+                          }
+                      }),48,12);
+
+                      add(page,button("查看历史记录",DARK,v->history()),48,16);
+                      add(page,button("返回首页",GREEN,v->home()),48,10);
+                  }
+              }
+
+              public void onBackPressed(){
+                  if(screen==2)history();
+                  else if(screen==1)home();
+                  else super.onBackPressed();
+              }
+          }
+          JAVA
+
+      - name: Compile and sign APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SDK="$ANDROID_HOME"
+          BUILD="$SDK/build-tools/35.0.0"
+          ANDROID="$SDK/platforms/android-35/android.jar"
+
+          javac -encoding UTF-8 \
+            -source 8 -target 8 \
+            -bootclasspath "$ANDROID" \
+            -d classes \
+            src/com/hearttrack/app/*.java
+
+          jar cf app.jar -C classes .
+
+          "$BUILD/d8" \
+            --min-api 31 \
+            --lib "$ANDROID" \
+            --output dex app.jar
+
+          "$BUILD/aapt2" link \
+            -I "$ANDROID" \
+            --manifest AndroidManifest.xml \
+            -o unsigned.apk
+
+          zip -q -0 -j unsigned.apk dex/classes.dex
+
+          "$BUILD/zipalign" -f 4 unsigned.apk aligned.apk
+
+          PASS=$(openssl rand -hex 20)
+          echo "::add-mask::$PASS"
+
+          keytool -genkeypair \
+            -keystore hearttrack.p12 \
+            -storetype PKCS12 \
+            -storepass "$PASS" \
+            -keypass "$PASS" \
+            -alias hearttrack \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=HeartTrack Personal"
+
+          "$BUILD/apksigner" sign \
+            --ks hearttrack.p12 \
+            --ks-pass "pass:$PASS" \
+            --ks-key-alias hearttrack \
+            --out HeartTrack-v1.0.apk \
+            aligned.apk
+
+          "$BUILD/apksigner" verify \
+            --verbose HeartTrack-v1.0.apk
+
+          "$BUILD/aapt2" dump badging HeartTrack-v1.0.apk
+
+      - name: Download HeartTrack APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: HeartTrack-APK
+          path: HeartTrack-v1.0.apk
+          if-no-files-found: error
+          retention-days: 30
